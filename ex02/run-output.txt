@@ -1,0 +1,68 @@
+root@rikkei-lab:~/ex02# systemd-run -q --unit=spring-export --working-directory=/root/ex02 python3 app.py 8080 report-service
+root@rikkei-lab:~/ex02# cp api.example.com.before.conf /etc/nginx/sites-available/api.example.com && ln -s /etc/nginx/sites-available/api.example.com /etc/nginx/sites-enabled/ && nginx -t 2>&1 | tail -1 && systemctl reload nginx && sleep 1
+nginx: configuration file /etc/nginx/nginx.conf test is successful
+root@client:~# curl -s -o /dev/null -w 'HTTP %{http_code} after %{time_total}s\n' http://api.example.com/api/export/sales
+HTTP 504 after 120.086954s
+root@rikkei-lab:~/ex02# tail -n 1 /var/log/nginx/error.log
+2026/12/23 15:20:11 [error] 348#348: *1 upstream timed out (110: Connection timed out) while reading response header from upstream, client: 192.168.160.3, server: api.example.com, request: "GET /api/export/sales HTTP/1.1", upstream: "http://127.0.0.1:8080/api/export/sales", host: "api.example.com"
+root@rikkei-lab:~/ex02# grep 'upstream timed out' /var/log/nginx/error.log | cut -c1-20,100-175 | head -n 2   # the 1st request (default config) timed out TWICE
+2026/12/23 15:19:11 g response header from upstream, client: 192.168.160.3, server: api.example.
+2026/12/23 15:20:11 g response header from upstream, client: 192.168.160.3, server: api.example.
+root@rikkei-lab:~/ex02# journalctl -u spring-export -o short-iso --no-pager | grep 'GET /api/export' | head -n 2   # and the backend generated the report twice
+2026-12-23T15:19:41+00:00 rikkei-lab python3[332]: [report-service:8080] 127.0.0.1 "GET /api/export/sales HTTP/1.0" 200 -
+2026-12-23T15:20:41+00:00 rikkei-lab python3[332]: [report-service:8080] 127.0.0.1 "GET /api/export/sales HTTP/1.0" 200 -
+root@rikkei-lab:~/ex02# getent ahosts localhost | grep STREAM   # localhost = 2 addresses -> 2 upstream peers -> proxy_next_upstream retries on timeout
+127.0.0.1       STREAM localhost
+127.0.0.1       STREAM 
+root@rikkei-lab:~/ex02# systemctl restart spring-export; sleep 1; grep -vE '^\s*#' api.example.com.conf | grep -v '^\s*$'
+server {
+    listen 80;
+    server_name api.example.com;
+    location /api/export/ {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_connect_timeout 10s;   # open the TCP connection to the backend (keep short: a dead backend fails fast)
+        proxy_send_timeout    120s;  # max gap between two writes of the request to the backend
+        proxy_read_timeout    120s;  # max gap between two reads of the response (the export needs ~90s of silence)
+        send_timeout          120s;  # max gap between two writes of the response to the client
+        proxy_next_upstream off;
+    }
+}
+root@rikkei-lab:~/ex02# cp api.example.com.conf /etc/nginx/sites-available/api.example.com && nginx -t && systemctl reload nginx && sleep 1 && echo reloaded
+nginx: the configuration file /etc/nginx/nginx.conf syntax is ok
+nginx: configuration file /etc/nginx/nginx.conf test is successful
+reloaded
+root@client:~# curl -s -w 'HTTP %{http_code} after %{time_total}s\n' http://api.example.com/api/export/sales
+{"service": "report-service", "port": 8080, "method": "GET", "path": "/api/export/sales", "remote_addr": "127.0.0.1", "host": "api.example.com", "x_real_ip": "192.168.160.3", "x_forwarded_for": "192.168.160.3", "x_forwarded_proto": null, "report": "sales-2026.xlsx", "took_seconds": 90.0}
+HTTP 200 after 90.000006s
+root@client:~# curl -s -o /dev/null -w 'export taking 130s (over the new limit): HTTP %{http_code} after %{time_total}s\n' 'http://api.example.com/api/export/sales?seconds=130'
+export taking 130s (over the new limit): HTTP 504 after 120.097309s
+root@rikkei-lab:~/ex02# journalctl _SYSTEMD_INVOCATION_ID=$(systemctl show -p InvocationID --value spring-export) -o short-iso --no-pager | grep 'GET /api/export'   # each request ran the export exactly once
+2026-12-23T15:27:28+00:00 rikkei-lab python3[1219]: [report-service:8080] 127.0.0.1 "GET /api/export/sales HTTP/1.0" 200 -
+2026-12-23T15:29:38+00:00 rikkei-lab python3[1219]: [report-service:8080] 127.0.0.1 "GET /api/export/sales?seconds=130 HTTP/1.0" 200 -
+root@rikkei-lab:~/ex02# grep 'upstream timed out' /var/log/nginx/error.log | tail -n 1 | cut -c1-150
+2026/12/23 15:29:28 [error] 1238#1238: *20 upstream timed out (110: Connection timed out) while reading response header from upstream, client: 192.168
+
+===== First attempt of the fixed config (still proxy_pass http://localhost:8080, no proxy_next_upstream off) =====
+root@rikkei-lab:~/ex02# diff api.example.com.before.conf api.example.com.conf | grep '^>'
+> # /etc/nginx/sites-available/api.example.com
+>     # Long timeouts only for the slow export endpoint; the rest of the API keeps the 60s defaults
+>         proxy_set_header Host $host;
+>         proxy_set_header X-Real-IP $remote_addr;
+>         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+> 
+>         proxy_connect_timeout 10s;   # open the TCP connection to the backend (keep short: a dead backend fails fast)
+>         proxy_send_timeout    120s;  # max gap between two writes of the request to the backend
+>         proxy_read_timeout    120s;  # max gap between two reads of the response (the export needs ~90s of silence)
+>         send_timeout          120s;  # max gap between two writes of the response to the client
+root@rikkei-lab:~/ex02# cp api.example.com.conf /etc/nginx/sites-available/api.example.com && nginx -t && systemctl reload nginx && sleep 1 && echo reloaded
+nginx: the configuration file /etc/nginx/nginx.conf syntax is ok
+nginx: configuration file /etc/nginx/nginx.conf test is successful
+reloaded
+root@client:~# curl -s -w 'HTTP %{http_code} after %{time_total}s\n' http://api.example.com/api/export/sales
+{"service": "report-service", "port": 8080, "method": "GET", "path": "/api/export/sales", "remote_addr": "127.0.0.1", "host": "api.example.com", "x_real_ip": "192.168.160.3", "x_forwarded_for": "192.168.160.3", "x_forwarded_proto": null, "report": "sales-2026.xlsx", "took_seconds": 90.0}
+HTTP 200 after 89.999382s
+root@client:~# curl -s -o /dev/null -w 'export taking 130s (over the new limit): HTTP %{http_code} after %{time_total}s\n' 'http://api.example.com/api/export/sales?seconds=130'
+export taking 130s (over the new limit): HTTP 504 after 240.171043s
